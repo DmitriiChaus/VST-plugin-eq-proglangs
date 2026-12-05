@@ -2,6 +2,32 @@
 
 #include <math.h>
 
+static const double two_pi = 6.283185307179586;
+
+static bool valid_filter_parameters(double sample_rate, double frequency,
+                                    double gain_db, double q)
+{
+    return isfinite(sample_rate) && isfinite(frequency) &&
+           isfinite(gain_db) && isfinite(q) &&
+           sample_rate > 0.0 && frequency > 0.0 &&
+           frequency < sample_rate * 0.5 && q > 0.0;
+}
+
+static bool save_stable_coefficients(BiquadCoefficients *coefficients,
+                                     BiquadCoefficients candidate)
+{
+    // эти два условия удерживают оба полюса внутри единичного круга
+    // тогда отклик на импульс затухает, и фильтр устойчив
+    if (!isfinite(candidate.b0) || !isfinite(candidate.b1) ||
+        !isfinite(candidate.b2) ||
+        !(fabs(candidate.a2) < 1.0 && fabs(candidate.a1) < 1.0 + candidate.a2)) {
+        return false;
+    }
+
+    *coefficients = candidate;
+    return true;
+}
+
 float biquad_process(const BiquadCoefficients *coefficients,
                      BiquadState *state, float input)
 {
@@ -17,10 +43,7 @@ bool biquad_make_peak(BiquadCoefficients *coefficients,
                       double sample_rate, double frequency,
                       double gain_db, double q)
 {
-    if (!isfinite(sample_rate) || !isfinite(frequency) ||
-        !isfinite(gain_db) || !isfinite(q) ||
-        sample_rate <= 0.0 || frequency <= 0.0 ||
-        frequency >= sample_rate * 0.5 || q <= 0.0) {
+    if (!valid_filter_parameters(sample_rate, frequency, gain_db, q)) {
         return false;
     }
 
@@ -31,7 +54,6 @@ bool biquad_make_peak(BiquadCoefficients *coefficients,
     }
 
     // переводим частоту из герц в радианы на отсчёт
-    const double two_pi = 6.283185307179586;
     const double omega = two_pi * (frequency / sample_rate);
 
     // в формуле peak нужен корень из линейного усиления,
@@ -53,13 +75,110 @@ bool biquad_make_peak(BiquadCoefficients *coefficients,
         .a2 = (1.0 - alpha / amplitude) / a0,
     };
 
-    // эти два условия удерживают оба полюса внутри единичного круга
-    // тогда отклик на импульс затухает, и фильтр устойчив
-    if (!isfinite(peak.b0) || !isfinite(peak.b2) ||
-        !(fabs(peak.a2) < 1.0 && fabs(peak.a1) < 1.0 + peak.a2)) {
+    return save_stable_coefficients(coefficients, peak);
+}
+
+static bool biquad_make_shelf(BiquadCoefficients *coefficients,
+                              double sample_rate, double frequency,
+                              double gain_db, double q, bool high_shelf)
+{
+    if (!valid_filter_parameters(sample_rate, frequency, gain_db, q)) {
         return false;
     }
 
-    *coefficients = peak;
+    if (gain_db == 0.0) {
+        *coefficients = (BiquadCoefficients){.b0 = 1.0};
+        return true;
+    }
+
+    const double omega = two_pi * (frequency / sample_rate);
+    const double amplitude = pow(10.0, gain_db / 40.0);
+    const double alpha = (0.5 * sin(omega)) / q;
+    const double damping = 2.0 * sqrt(amplitude) * alpha;
+
+    // отражение полки по частоте меняет знак cos(omega)
+    // при замене z на -z также меняются знаки членов первого порядка b1 и a1
+    const double sign = high_shelf ? -1.0 : 1.0;
+    const double cosine = sign * cos(omega);
+    const double sum = amplitude + 1.0;
+    const double difference = amplitude - 1.0;
+
+    // общие части формул shelf из audio eq cookbook
+    const double numerator = sum - difference * cosine;
+    const double denominator = sum + difference * cosine;
+    const double a0 = denominator + damping;
+
+    const BiquadCoefficients shelf = {
+        .b0 = amplitude * (numerator + damping) / a0,
+        .b1 = sign * 2.0 * amplitude * (difference - sum * cosine) / a0,
+        .b2 = amplitude * (numerator - damping) / a0,
+        .a1 = -sign * 2.0 * (difference + sum * cosine) / a0,
+        .a2 = (denominator - damping) / a0,
+    };
+
+    return save_stable_coefficients(coefficients, shelf);
+}
+
+bool biquad_make_low_shelf(BiquadCoefficients *coefficients,
+                           double sample_rate, double frequency,
+                           double gain_db, double q)
+{
+    return biquad_make_shelf(coefficients, sample_rate, frequency, gain_db, q, false);
+}
+
+bool biquad_make_high_shelf(BiquadCoefficients *coefficients,
+                            double sample_rate, double frequency,
+                            double gain_db, double q)
+{
+    return biquad_make_shelf(coefficients, sample_rate, frequency, gain_db, q, true);
+}
+
+bool stereo_eq_init(StereoEq *eq, double sample_rate,
+                    const StereoEqBandSettings settings[STEREO_EQ_BAND_COUNT])
+{
+    StereoEq candidate = {0};
+    const StereoEqBandSettings low = settings[STEREO_EQ_LOW];
+    const StereoEqBandSettings peak = settings[STEREO_EQ_PEAK];
+    const StereoEqBandSettings high = settings[STEREO_EQ_HIGH];
+
+    // сначала проверяем все полосы, потом применяем новые настройки
+    if (!biquad_make_low_shelf(&candidate.coefficients[STEREO_EQ_LOW],
+                              sample_rate, low.frequency, low.gain_db, low.q) ||
+        !biquad_make_peak(&candidate.coefficients[STEREO_EQ_PEAK],
+                          sample_rate, peak.frequency, peak.gain_db, peak.q) ||
+        !biquad_make_high_shelf(&candidate.coefficients[STEREO_EQ_HIGH],
+                               sample_rate, high.frequency, high.gain_db, high.q)) {
+        return false;
+    }
+
+    *eq = candidate;
     return true;
+}
+
+void stereo_eq_reset(StereoEq *eq)
+{
+    for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+        eq->left_state[band] = (BiquadState){0};
+        eq->right_state[band] = (BiquadState){0};
+    }
+}
+
+void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right_input,
+                       float *left_output, float *right_output, size_t frame_count)
+{
+    for (size_t frame = 0; frame < frame_count; ++frame) {
+        float left = left_input[frame];
+        float right = right_input[frame];
+
+        // выход каждой полосы идёт на вход следующей
+        // коэффициенты общие, у каждого канала своё состояние
+        for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+            const BiquadCoefficients *coefficients = &eq->coefficients[band];
+            left = biquad_process(coefficients, &eq->left_state[band], left);
+            right = biquad_process(coefficients, &eq->right_state[band], right);
+        }
+
+        left_output[frame] = left;
+        right_output[frame] = right;
+    }
 }

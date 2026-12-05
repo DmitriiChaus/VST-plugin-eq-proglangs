@@ -57,6 +57,64 @@ static void test_peak_gain(double gain_db, float expected)
            gain_db, output);
 }
 
+static float measure_gain(const BiquadCoefficients *coefficients, double frequency)
+{
+    BiquadState state = {0};
+    const double omega = 6.283185307179586 * (frequency / 48000.0);
+    double input_energy = 0.0;
+    double output_energy = 0.0;
+
+    // сравниваем энергии за целое число периодов после затухания перехода
+    for (int i = 0; i < 1024; ++i) {
+        const float input = (float)cos(omega * i);
+        const float output = biquad_process(coefficients, &state, input);
+        if (i >= 512) {
+            input_energy += (double)input * input;
+            output_energy += (double)output * output;
+        }
+    }
+
+    return (float)sqrt(output_energy / input_energy);
+}
+
+static void test_shelf_gain(bool low_shelf, double gain_db, double q)
+{
+    BiquadCoefficients coefficients;
+    const double transition_frequency = 6000.0;
+    const bool designed = low_shelf
+        ? biquad_make_low_shelf(&coefficients, 48000.0, transition_frequency, gain_db, q)
+        : biquad_make_high_shelf(&coefficients, 48000.0, transition_frequency, gain_db, q);
+    check(designed, "не удалось рассчитать коэффициенты полки");
+
+    const float plateau_gain = (float)pow(10.0, gain_db / 20.0);
+    const float low_gain = measure_gain(&coefficients, 0.0);
+    const float middle_gain = measure_gain(&coefficients, transition_frequency);
+    const float high_gain = measure_gain(&coefficients, 24000.0);
+
+    // в середине перехода усиление в дб вдвое меньше усиления на полке
+    check_close(low_gain, low_shelf ? plateau_gain : 1.0f, 1e-5f, "усиление внизу");
+    check_close(middle_gain, sqrtf(plateau_gain), 1e-5f, "усиление в середине полки");
+    check_close(high_gain, low_shelf ? 1.0f : plateau_gain, 1e-5f, "усиление вверху");
+    printf("%s при %+.2f дб и q %.2f — внизу %.3f, в переходе %.3f, вверху %.3f\n",
+           low_shelf ? "low shelf" : "high shelf", gain_db, q,
+           low_gain, middle_gain, high_gain);
+}
+
+static void test_shelf_q(void)
+{
+    BiquadCoefficients low_q, high_q;
+    check(biquad_make_low_shelf(&low_q, 48000.0, 6000.0, 12.0, 0.5),
+          "расчёт полки с малой добротностью");
+    check(biquad_make_low_shelf(&high_q, 48000.0, 6000.0, 12.0, 1.25),
+          "расчёт полки с большой добротностью");
+
+    // в середине перехода усиление от q не зависит, поэтому берём 3 кгц
+    const float gain_low_q = measure_gain(&low_q, 3000.0);
+    const float gain_high_q = measure_gain(&high_q, 3000.0);
+    check(gain_high_q > gain_low_q + 0.01f, "добротность должна менять форму перехода");
+    puts("изменение добротности изменило форму перехода полки");
+}
+
 int main(void)
 {
     test_impulse();
@@ -67,11 +125,19 @@ int main(void)
     test_peak_gain(double_gain_db, 2.0f);
     test_peak_gain(-double_gain_db, 0.5f);
 
+    test_shelf_gain(true, double_gain_db, 0.707);
+    test_shelf_gain(true, -double_gain_db, 1.25);
+    test_shelf_gain(false, double_gain_db, 1.25);
+    test_shelf_gain(false, -double_gain_db, 0.707);
+    test_shelf_gain(true, 0.0, 0.707);
+    test_shelf_gain(false, 0.0, 0.707);
+    test_shelf_q();
+
     BiquadCoefficients coefficients;
     check(!biquad_make_peak(&coefficients, 48000.0, 24000.0, 6.0, 1.0),
           "фильтр принял частоту найквиста");
     puts("частота найквиста отклонена");
 
-    puts("проверки для biquad пройдены");
+    puts("проверки для biquad, peak и полок пройдены");
     return EXIT_SUCCESS;
 }

@@ -14,3 +14,11 @@ enable_testing()
 add_executable(biquad_tests test_biquad.c)
 target_link_libraries(biquad_tests PRIVATE VST_PLUGIN_EQ_PL)
 add_test(NAME biquad_tests COMMAND biquad_tests)
+
+add_executable(stereo_eq_tests test_stereo_eq.c)
+target_link_libraries(stereo_eq_tests PRIVATE VST_PLUGIN_EQ_PL)
+add_test(NAME stereo_eq_tests COMMAND stereo_eq_tests)
+
+add_executable(response_tests test_response.c)
+target_link_libraries(response_tests PRIVATE VST_PLUGIN_EQ_PL)
+add_test(NAME response_tests COMMAND response_tests)

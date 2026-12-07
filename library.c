@@ -136,7 +136,7 @@ bool biquad_make_high_shelf(BiquadCoefficients *coefficients,
 bool stereo_eq_init(StereoEq *eq, double sample_rate,
                     const StereoEqBandSettings settings[STEREO_EQ_BAND_COUNT])
 {
-    StereoEq candidate = {0};
+    StereoEq candidate = {.sample_rate = sample_rate};
     const StereoEqBandSettings low = settings[STEREO_EQ_LOW];
     const StereoEqBandSettings peak = settings[STEREO_EQ_PEAK];
     const StereoEqBandSettings high = settings[STEREO_EQ_HIGH];
@@ -181,4 +181,35 @@ void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right
         left_output[frame] = left;
         right_output[frame] = right;
     }
+}
+
+double stereo_eq_response_db(const StereoEq *eq, double frequency)
+{
+    if (!isfinite(eq->sample_rate) || eq->sample_rate <= 0.0 ||
+        !isfinite(frequency) || frequency < 0.0 || frequency > eq->sample_rate * 0.5) {
+        return NAN;
+    }
+
+    const double omega = two_pi * (frequency / eq->sample_rate);
+    const double cosine = cos(omega);
+    const double sine = sin(omega);
+    double gain_db = 0.0;
+
+    for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+        const BiquadCoefficients *c = &eq->coefficients[band];
+
+        // умножаем числитель и знаменатель на exp(i * omega)
+        // тогда вместо трёх степеней z остаются z, 1 и 1/z
+        // hypot вычисляет модуль по действительной и мнимой частям
+        const double numerator = hypot(c->b1 + (c->b0 + c->b2) * cosine,
+                                       (c->b0 - c->b2) * sine);
+        const double denominator = hypot(c->a1 + (1.0 + c->a2) * cosine,
+                                         (1.0 - c->a2) * sine);
+
+        // при последовательной обработке усиления перемножаются,
+        // поэтому в децибелах их можно просто сложить
+        gain_db += 20.0 * log10(numerator / denominator);
+    }
+
+    return gain_db;
 }

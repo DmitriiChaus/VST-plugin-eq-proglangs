@@ -48,6 +48,7 @@ typedef struct {
     BiquadCoefficients coefficients[STEREO_EQ_BAND_COUNT];
     BiquadState left_state[STEREO_EQ_BAND_COUNT];
     BiquadState right_state[STEREO_EQ_BAND_COUNT];
+    double sample_rate;
 } StereoEq;
 
 // при успехе сохраняет коэффициенты и обнуляет состояние обоих каналов
@@ -61,5 +62,9 @@ void stereo_eq_reset(StereoEq *eq);
 // выход может совпадать со входом своего канала, остальные наложения исключены
 void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right_input,
                        float *left_output, float *right_output, size_t frame_count);
+
+// усиление трёх полос в дб на заданной частоте в герцах
+// от 0 до частоты найквиста включительно, за пределами диапазона возвращает nan
+double stereo_eq_response_db(const StereoEq *eq, double frequency);
 
 #endif

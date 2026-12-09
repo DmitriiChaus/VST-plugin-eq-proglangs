@@ -22,3 +22,7 @@ add_test(NAME stereo_eq_tests COMMAND stereo_eq_tests)
 add_executable(response_tests test_response.c)
 target_link_libraries(response_tests PRIVATE VST_PLUGIN_EQ_PL)
 add_test(NAME response_tests COMMAND response_tests)
+
+add_executable(smoothing_tests test_smoothing.c)
+target_link_libraries(smoothing_tests PRIVATE VST_PLUGIN_EQ_PL)
+add_test(NAME smoothing_tests COMMAND smoothing_tests)

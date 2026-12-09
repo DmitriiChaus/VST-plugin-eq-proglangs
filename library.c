@@ -133,26 +133,104 @@ bool biquad_make_high_shelf(BiquadCoefficients *coefficients,
     return biquad_make_shelf(coefficients, sample_rate, frequency, gain_db, q, true);
 }
 
+static bool design_band(BiquadCoefficients *coefficients, size_t band,
+                        double sample_rate, StereoEqBandSettings settings)
+{
+    switch (band) {
+        case STEREO_EQ_LOW:
+            return biquad_make_low_shelf(coefficients, sample_rate, settings.frequency,
+                                         settings.gain_db, settings.q);
+        case STEREO_EQ_PEAK:
+            return biquad_make_peak(coefficients, sample_rate, settings.frequency,
+                                    settings.gain_db, settings.q);
+        case STEREO_EQ_HIGH:
+            return biquad_make_high_shelf(coefficients, sample_rate, settings.frequency,
+                                          settings.gain_db, settings.q);
+        default:
+            return false;
+    }
+}
+
 bool stereo_eq_init(StereoEq *eq, double sample_rate,
                     const StereoEqBandSettings settings[STEREO_EQ_BAND_COUNT])
 {
     StereoEq candidate = {.sample_rate = sample_rate};
-    const StereoEqBandSettings low = settings[STEREO_EQ_LOW];
-    const StereoEqBandSettings peak = settings[STEREO_EQ_PEAK];
-    const StereoEqBandSettings high = settings[STEREO_EQ_HIGH];
-
-    // сначала проверяем все полосы, потом применяем новые настройки
-    if (!biquad_make_low_shelf(&candidate.coefficients[STEREO_EQ_LOW],
-                              sample_rate, low.frequency, low.gain_db, low.q) ||
-        !biquad_make_peak(&candidate.coefficients[STEREO_EQ_PEAK],
-                          sample_rate, peak.frequency, peak.gain_db, peak.q) ||
-        !biquad_make_high_shelf(&candidate.coefficients[STEREO_EQ_HIGH],
-                               sample_rate, high.frequency, high.gain_db, high.q)) {
-        return false;
+    for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+        if (!design_band(&candidate.coefficients[band], band, sample_rate, settings[band])) {
+            return false;
+        }
+        candidate.ramps[band].current = settings[band];
+        candidate.ramps[band].target = settings[band];
     }
 
     *eq = candidate;
     return true;
+}
+
+static void apply_band(StereoEq *eq, size_t band, StereoEqBandSettings settings,
+                       BiquadCoefficients coefficients)
+{
+    if (settings.gain_db == 0.0) {
+        // при 0 дб числитель равен знаменателю, поэтому усиление равно единице
+        // оставляем прежние полюса, чтобы накопленный отклик затух без резкого обрыва
+        coefficients.a1 = eq->coefficients[band].a1;
+        coefficients.a2 = eq->coefficients[band].a2;
+        coefficients.b1 = coefficients.a1;
+        coefficients.b2 = coefficients.a2;
+    }
+    eq->coefficients[band] = coefficients;
+    eq->ramps[band].current = settings;
+}
+
+bool stereo_eq_set_band(StereoEq *eq, size_t band, StereoEqBandSettings settings,
+                        double transition_ms)
+{
+    if (band >= STEREO_EQ_BAND_COUNT || !isfinite(transition_ms) || transition_ms < 0.0) {
+        return false;
+    }
+
+    const double frames = round(eq->sample_rate * (transition_ms / 1000.0));
+    BiquadCoefficients coefficients;
+    if (!isfinite(frames) || frames > UINT32_MAX ||
+        !design_band(&coefficients, band, eq->sample_rate, settings)) {
+        return false;
+    }
+
+    StereoEqRamp *ramp = &eq->ramps[band];
+    // хост может присылать одно и то же значение в начале каждого блока
+    // повторное сообщение не должно каждый раз продлевать переход
+    if (frames > 0.0 && ramp->target.frequency == settings.frequency &&
+        ramp->target.gain_db == settings.gain_db && ramp->target.q == settings.q) {
+        return true;
+    }
+
+    ramp->target = settings;
+    ramp->frames_left = (uint32_t)frames;
+    if (ramp->frames_left == 0) {
+        apply_band(eq, band, settings, coefficients);
+    }
+    return true;
+}
+
+static void advance_band(StereoEq *eq, size_t band)
+{
+    StereoEqRamp *ramp = &eq->ramps[band];
+    StereoEqBandSettings next = ramp->target;
+    if (ramp->frames_left > 1) {
+        // делим оставшееся расстояние на число оставшихся стереокадров
+        // при смене цели стартуем с уже достигнутых значений, без скачка назад
+        const double remaining = ramp->frames_left;
+        const StereoEqBandSettings current = ramp->current;
+        next.frequency = current.frequency + (next.frequency - current.frequency) / remaining;
+        next.gain_db = current.gain_db + (next.gain_db - current.gain_db) / remaining;
+        next.q = current.q + (next.q - current.q) / remaining;
+    }
+
+    BiquadCoefficients coefficients;
+    if (design_band(&coefficients, band, eq->sample_rate, next)) {
+        apply_band(eq, band, next, coefficients);
+    }
+    --ramp->frames_left;
 }
 
 void stereo_eq_reset(StereoEq *eq)
@@ -173,6 +251,10 @@ void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right
         // выход каждой полосы идёт на вход следующей
         // коэффициенты общие, у каждого канала своё состояние
         for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+            // двигаем параметры один раз на пару отсчётов левого и правого каналов
+            if (eq->ramps[band].frames_left > 0) {
+                advance_band(eq, band);
+            }
             const BiquadCoefficients *coefficients = &eq->coefficients[band];
             left = biquad_process(coefficients, &eq->left_state[band], left);
             right = biquad_process(coefficients, &eq->right_state[band], right);

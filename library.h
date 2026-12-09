@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // коэффициенты уже поделены на a0
 typedef struct {
@@ -45,10 +46,17 @@ typedef struct {
 } StereoEqBandSettings;
 
 typedef struct {
+    StereoEqBandSettings current;
+    StereoEqBandSettings target;
+    uint32_t frames_left;
+} StereoEqRamp;
+
+typedef struct {
     BiquadCoefficients coefficients[STEREO_EQ_BAND_COUNT];
     BiquadState left_state[STEREO_EQ_BAND_COUNT];
     BiquadState right_state[STEREO_EQ_BAND_COUNT];
     double sample_rate;
+    StereoEqRamp ramps[STEREO_EQ_BAND_COUNT];
 } StereoEq;
 
 // при успехе сохраняет коэффициенты и обнуляет состояние обоих каналов
@@ -56,6 +64,12 @@ typedef struct {
 bool stereo_eq_init(StereoEq *eq, double sample_rate,
                     const StereoEqBandSettings settings[STEREO_EQ_BAND_COUNT]);
 
+// вызывать в потоке обработки перед нужным блоком или его частью
+// 0 мс применяет настройки сразу, при ошибке прежний переход продолжается
+bool stereo_eq_set_band(StereoEq *eq, size_t band, StereoEqBandSettings settings,
+                        double transition_ms);
+
+// сбрасывает историю сигнала, сохраняя текущие настройки и ход перехода
 void stereo_eq_reset(StereoEq *eq);
 
 // передаются два отдельных буфера по frame_count отсчётов

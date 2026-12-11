@@ -77,6 +77,10 @@ void stereo_eq_reset(StereoEq *eq);
 void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right_input,
                        float *left_output, float *right_output, size_t frame_count);
 
+// эталонная обработка на c для сравнения с оптимизированной версией
+void stereo_eq_process_scalar(StereoEq *eq, const float *left_input, const float *right_input,
+                              float *left_output, float *right_output, size_t frame_count);
+
 // усиление трёх полос в дб на заданной частоте в герцах
 // от 0 до частоты найквиста включительно, за пределами диапазона возвращает nan
 double stereo_eq_response_db(const StereoEq *eq, double frequency);

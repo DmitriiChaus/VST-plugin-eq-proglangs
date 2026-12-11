@@ -241,8 +241,8 @@ void stereo_eq_reset(StereoEq *eq)
     }
 }
 
-void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right_input,
-                       float *left_output, float *right_output, size_t frame_count)
+void stereo_eq_process_scalar(StereoEq *eq, const float *left_input, const float *right_input,
+                              float *left_output, float *right_output, size_t frame_count)
 {
     for (size_t frame = 0; frame < frame_count; ++frame) {
         float left = left_input[frame];
@@ -263,6 +263,59 @@ void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right
         left_output[frame] = left;
         right_output[frame] = right;
     }
+}
+
+#ifdef EQ_USE_NEON
+// проверяем расположение полей, которые ассемблер читает по смещениям в байтах
+_Static_assert(STEREO_EQ_BAND_COUNT == 3, "expected three bands");
+_Static_assert(sizeof(BiquadCoefficients) == 40 &&
+               offsetof(BiquadCoefficients, b0) == 0 &&
+               offsetof(BiquadCoefficients, b1) == 8 &&
+               offsetof(BiquadCoefficients, b2) == 16 &&
+               offsetof(BiquadCoefficients, a1) == 24 &&
+               offsetof(BiquadCoefficients, a2) == 32, "unexpected coefficient layout");
+_Static_assert(sizeof(BiquadState) == 16 && offsetof(BiquadState, z1) == 0 &&
+               offsetof(BiquadState, z2) == 8, "unexpected state layout");
+
+void stereo_eq_neon_fixed(const BiquadCoefficients *coefficients,
+                          BiquadState *left_state, BiquadState *right_state,
+                          const float *left_input, const float *right_input,
+                          float *left_output, float *right_output, size_t frame_count);
+#endif
+
+void stereo_eq_process(StereoEq *eq, const float *left_input, const float *right_input,
+                       float *left_output, float *right_output, size_t frame_count)
+{
+#ifdef EQ_USE_NEON
+    if (frame_count == 0) {
+        return;
+    }
+
+    // пока хотя бы одна полоса меняется, коэффициенты пересчитываются на c
+    size_t changing_frames = 0;
+    for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+        if (eq->ramps[band].frames_left > changing_frames) {
+            changing_frames = eq->ramps[band].frames_left;
+        }
+    }
+    if (changing_frames > frame_count) {
+        changing_frames = frame_count;
+    }
+    if (changing_frames > 0) {
+        stereo_eq_process_scalar(eq, left_input, right_input, left_output, right_output,
+                                 changing_frames);
+    }
+
+    // оба пути используют одни и те же задержки, в том числе на границе внутри блока
+    if (changing_frames < frame_count) {
+        stereo_eq_neon_fixed(eq->coefficients, eq->left_state, eq->right_state,
+                             left_input + changing_frames, right_input + changing_frames,
+                             left_output + changing_frames, right_output + changing_frames,
+                             frame_count - changing_frames);
+    }
+#else
+    stereo_eq_process_scalar(eq, left_input, right_input, left_output, right_output, frame_count);
+#endif
 }
 
 double stereo_eq_response_db(const StereoEq *eq, double frequency)

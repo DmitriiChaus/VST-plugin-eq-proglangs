@@ -10,7 +10,24 @@ if(NOT MSVC)
     target_link_libraries(VST_PLUGIN_EQ_PL PUBLIC m)
 endif()
 
+option(EQ_ENABLE_NEON "Use the ARM64 NEON stereo kernel when available" ON)
+set(eq_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(eq_arch "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+
 enable_testing()
+if(EQ_ENABLE_NEON AND eq_arch MATCHES "^(arm64|aarch64)$" AND
+        CMAKE_C_COMPILER_ID MATCHES "Clang|GNU" AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    enable_language(ASM)
+    target_sources(VST_PLUGIN_EQ_PL PRIVATE stereo_neon.S)
+    target_compile_definitions(VST_PLUGIN_EQ_PL PRIVATE EQ_USE_NEON=1)
+
+    add_executable(neon_tests test_neon.c)
+    target_link_libraries(neon_tests PRIVATE VST_PLUGIN_EQ_PL)
+    add_test(NAME neon_tests COMMAND neon_tests)
+endif()
+
 add_executable(biquad_tests test_biquad.c)
 target_link_libraries(biquad_tests PRIVATE VST_PLUGIN_EQ_PL)
 add_test(NAME biquad_tests COMMAND biquad_tests)

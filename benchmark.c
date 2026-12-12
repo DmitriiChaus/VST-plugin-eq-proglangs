@@ -27,8 +27,27 @@ typedef struct {
 } StereoBuffer;
 
 static StereoBuffer input;
-static StereoBuffer output;
 static StereoBuffer reference;
+static const double tolerance = 1e-6;
+
+typedef void (*ProcessBlock)(StereoEq *, const float *, const float *,
+                             float *, float *, size_t);
+
+typedef struct {
+    const char *name;
+    ProcessBlock process;
+    StereoBuffer output;
+    uint64_t durations[run_count];
+} Implementation;
+
+static Implementation implementations[] = {
+    {.name = "c", .process = stereo_eq_process_scalar},
+#ifdef EQ_USE_NEON
+    {.name = "neon", .process = stereo_eq_process},
+#endif
+};
+
+enum { implementation_count = sizeof implementations / sizeof implementations[0] };
 
 static void prepare_signal(void)
 {
@@ -54,25 +73,30 @@ static uint64_t time_ns(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
-static void process_signal(StereoEq *eq, size_t block_size, StereoBuffer *destination)
+static void process_signal(StereoEq *eq, size_t block_size, Implementation *impl)
 {
     for (size_t offset = 0; offset < signal_frames; offset += block_size) {
-        stereo_eq_process(eq, input.left + offset, input.right + offset,
-                          destination->left + offset, destination->right + offset, block_size);
+        impl->process(eq, input.left + offset, input.right + offset,
+                      impl->output.left + offset, impl->output.right + offset, block_size);
     }
 }
 
-static void check_result(size_t block_size)
+static double check_result(const StereoBuffer *actual, const StereoBuffer *expected,
+                           size_t block_size, const char *name)
 {
-    // сравниваем оба канала с тем же сигналом, обработанным целиком
+    double maximum = 0.0;
     for (size_t i = 0; i < signal_frames; ++i) {
-        const float left_error = fabsf(output.left[i] - reference.left[i]);
-        const float right_error = fabsf(output.right[i] - reference.right[i]);
-        if (!(left_error <= 1e-6f && right_error <= 1e-6f)) {
-            fprintf(stderr, "расхождение при размере блока %zu, кадр %zu\n", block_size, i);
+        const double left = fabs((double)actual->left[i] - expected->left[i]);
+        const double right = fabs((double)actual->right[i] - expected->right[i]);
+        // сравнение в такой форме также отклоняет nan в любом из каналов
+        if (!(left <= tolerance && right <= tolerance)) {
+            fprintf(stderr, "%s, блок %zu, кадр %zu — ошибка слева %.9g, справа %.9g\n",
+                    name, block_size, i, left, right);
             exit(EXIT_FAILURE);
         }
+        maximum = fmax(maximum, fmax(left, right));
     }
+    return maximum;
 }
 
 static int compare_times(const void *first, const void *second)
@@ -82,6 +106,22 @@ static int compare_times(const void *first, const void *second)
     return (a > b) - (a < b);
 }
 
+static uint64_t measure(const StereoEq *initial, size_t block_size, Implementation *impl)
+{
+    // на старте каждого замера состояние одинаковое, между блоками оно сохраняется
+    StereoEq eq = *initial;
+    const uint64_t start = time_ns();
+    for (int pass = 0; pass < passes_per_run; ++pass) {
+        process_signal(&eq, block_size, impl);
+    }
+    const uint64_t elapsed = time_ns() - start;
+    if (elapsed == 0) {
+        fprintf(stderr, "недостаточная точность таймера\n");
+        exit(EXIT_FAILURE);
+    }
+    return elapsed;
+}
+
 static void benchmark_blocks(const StereoEq *initial, size_t block_size)
 {
     if (block_size == 0 || signal_frames % block_size != 0) {
@@ -89,41 +129,62 @@ static void benchmark_blocks(const StereoEq *initial, size_t block_size)
         exit(EXIT_FAILURE);
     }
 
-    StereoEq eq = *initial;
-    process_signal(&eq, block_size, &output);
-    check_result(block_size);
-
-    // прогреваем код и данные до первого замера
-    for (int pass = 0; pass < 8; ++pass) {
-        process_signal(&eq, block_size, &output);
+    // проверяем первый проход по блокам относительно цельного буфера на c
+    double maximum = 0.0;
+    for (size_t i = 0; i < implementation_count; ++i) {
+        Implementation *impl = &implementations[i];
+        StereoEq eq = *initial;
+        process_signal(&eq, block_size, impl);
+        const double error = check_result(&impl->output, &reference, block_size, impl->name);
+        maximum = fmax(maximum, error);
+        for (int pass = 0; pass < 8; ++pass) {
+            process_signal(&eq, block_size, impl);
+        }
     }
 
-    uint64_t durations[run_count];
     for (int run = 0; run < run_count; ++run) {
-        // каждый замер начинаем с одинаковым состоянием фильтров
-        eq = *initial;
-        const uint64_t start = time_ns();
-        for (int pass = 0; pass < passes_per_run; ++pass) {
-            process_signal(&eq, block_size, &output);
+        // чередуем порядок запуска, чтобы одна версия не шла первой каждый раз
+        for (size_t i = 0; i < implementation_count; ++i) {
+            const size_t index = (i + (size_t)run) % implementation_count;
+            Implementation *impl = &implementations[index];
+            impl->durations[run] = measure(initial, block_size, impl);
         }
-        durations[run] = time_ns() - start;
 
-        // после последнего прохода сигнал должен оставаться конечным
+        // после 128 проходов проверяем последний буфер уже с накопленной историей
+#ifdef EQ_USE_NEON
+        const double error = check_result(&implementations[1].output, &implementations[0].output,
+                                          block_size, "neon");
+        maximum = fmax(maximum, error);
+#else
         for (size_t i = 0; i < signal_frames; ++i) {
-            if (!isfinite(output.left[i]) || !isfinite(output.right[i])) {
+            if (!isfinite(implementations[0].output.left[i]) ||
+                !isfinite(implementations[0].output.right[i])) {
                 fprintf(stderr, "некорректный выходной сигнал в кадре %zu\n", i);
                 exit(EXIT_FAILURE);
             }
         }
+#endif
     }
 
-    // медиана меньше зависит от случайных задержек со стороны системы
-    qsort(durations, run_count, sizeof durations[0], compare_times);
+    printf("\nблок %zu — максимальная ошибка %.9g\n", block_size, maximum);
     const double frames = (double)signal_frames * passes_per_run;
-    const double ns_per_frame = (double)durations[run_count / 2] / frames;
-    const double us_per_block = ns_per_frame * (double)block_size / 1000.0;
-    printf("блок %4zu — %.3f мкс на блок, %.3f нс на стереокадр\n",
-           block_size, us_per_block, ns_per_frame);
+    double ns_per_frame[implementation_count];
+    for (size_t i = 0; i < implementation_count; ++i) {
+        Implementation *impl = &implementations[i];
+        qsort(impl->durations, run_count, sizeof impl->durations[0], compare_times);
+        ns_per_frame[i] = (double)impl->durations[run_count / 2] / frames;
+        const double us_per_block = ns_per_frame[i] * (double)block_size / 1000.0;
+        printf("%-4s  %.3f мкс на блок, %.3f нс на стереокадр\n",
+               impl->name, us_per_block, ns_per_frame[i]);
+    }
+
+#ifdef EQ_USE_NEON
+    // при ускорении вдвое за секунду обрабатываем на 100% больше кадров,
+    // а время обработки того же блока уменьшается на 50%
+    const double speedup = ns_per_frame[0] / ns_per_frame[1];
+    printf("ускорение %.3f×, производительность %+.2f%%, время обработки %+.2f%%\n",
+           speedup, (speedup - 1.0) * 100.0, (1.0 / speedup - 1.0) * 100.0);
+#endif
 }
 
 int main(void)
@@ -136,19 +197,24 @@ int main(void)
 
     prepare_signal();
     StereoEq full = eq;
-    stereo_eq_process(&full, input.left, input.right, reference.left, reference.right,
-                      signal_frames);
+    stereo_eq_process_scalar(&full, input.left, input.right, reference.left, reference.right,
+                             signal_frames);
 
 #ifndef NDEBUG
     puts("отладочная сборка, для замеров производительности выбери release");
 #endif
-    printf("скалярная обработка на c, три полосы, стерео, %.0f гц\n", sample_rate);
+#ifdef EQ_USE_NEON
+    puts("сравнение скалярной версии на c и arm64 neon");
+#else
+    puts("сборка без neon, замеряется только скалярная версия на c");
+#endif
+    printf("три полосы, постоянные параметры, стерео, %.0f гц\n", sample_rate);
     printf("медиана по %d замерам, по %d стереокадров в каждом\n",
            run_count, signal_frames * passes_per_run);
     const size_t block_sizes[] = {64, 256, 1024};
     for (size_t i = 0; i < sizeof block_sizes / sizeof block_sizes[0]; ++i) {
         benchmark_blocks(&eq, block_sizes[i]);
     }
-    puts("обработка по блокам совпала с обработкой целого буфера");
+    printf("\nпроверки пройдены, допустимая ошибка %.9g\n", tolerance);
     return EXIT_SUCCESS;
 }

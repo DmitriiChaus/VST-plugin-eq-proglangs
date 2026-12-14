@@ -2,8 +2,7 @@
 #include "public.sdk/source/vst/vstaudioeffect.h"
 #include "public.sdk/source/vst/vsteditcontroller.h"
 
-#include "pluginterfaces/vst/ivstparameterchanges.h"
-#include "parameters.h"
+#include "automation.h"
 
 namespace DwskrtwEQ {
 using namespace Steinberg;
@@ -43,17 +42,28 @@ public:
         return AudioEffect::setBusArrangements(inputs, inputCount, outputs, outputCount);
     }
 
+    tresult PLUGIN_API getState(IBStream* stream) override
+    {
+        Snapshot latest;
+        // после загрузки проекта старый аудиоблок ещё может закончить обработку
+        if (toHost.receive(latest) && latest.revision == host.revision) {
+            host = latest;
+        }
+        return writeState(stream, host.values) ? kResultOk : kResultFalse;
+    }
+
+    tresult PLUGIN_API setState(IBStream* stream) override
+    {
+        if (!readState(stream, host.values)) return kResultFalse;
+        ++host.revision;
+        toAudio.send(host);
+        return kResultOk;
+    }
+
     tresult PLUGIN_API setupProcessing(ProcessSetup& setup) override
     {
         if (!std::isfinite(setup.sampleRate) || setup.sampleRate <= 0.0 ||
-            setup.symbolicSampleSize != kSample32) {
-            return kResultFalse;
-        }
-        Settings initial = settings;
-        for (auto& band : initial) {
-            band.frequency = limitFrequency(band.frequency, setup.sampleRate);
-        }
-        if (!stereo_eq_init(&eq, setup.sampleRate, initial.data())) {
+            setup.symbolicSampleSize != kSample32 || !prepare(setup.sampleRate)) {
             return kResultFalse;
         }
         return AudioEffect::setupProcessing(setup);
@@ -61,10 +71,7 @@ public:
 
     tresult PLUGIN_API setProcessing(TBool state) override
     {
-        // при новом запуске убираем остаток прошлого сигнала, сохраняя настройки
-        if (state) {
-            stereo_eq_reset(&eq);
-        }
+        if (state) stereo_eq_reset(&eq);
         return kResultOk;
     }
 
@@ -73,18 +80,19 @@ public:
         if (data.numSamples < 0 || data.numInputs < 0 || data.numOutputs < 0) {
             return kInvalidArgument;
         }
-        // хост может передать настройки отдельно, без аудиобуферов
-        if (data.inputParameterChanges) {
-            readChanges(*data.inputParameterChanges);
+        // восстановление настроек выполняется между блоками в потоке обработки
+        if (toAudio.receive(audio) && eq.sample_rate > 0.0 && !prepare(eq.sample_rate)) {
+            return kResultFalse;
         }
+        auto* changes = data.inputParameterChanges;
         if (data.numSamples == 0 || data.numInputs == 0 || data.numOutputs == 0) {
+            if (changes) flush(*changes);
             return kResultOk;
         }
         if (eq.sample_rate <= 0.0 || data.symbolicSampleSize != kSample32 ||
             data.numInputs != 1 || data.numOutputs != 1 || !data.inputs || !data.outputs) {
             return kInvalidArgument;
         }
-
         const auto& input = data.inputs[0];
         auto& output = data.outputs[0];
         auto** in = input.channelBuffers32;
@@ -95,7 +103,26 @@ public:
         }
 
         // на тихом входе всё ещё может затухать отклик фильтра из прошлого блока
-        stereo_eq_process(&eq, in[0], in[1], out[0], out[1], data.numSamples);
+        if (!changes || changes->getParameterCount() == 0) {
+            stereo_eq_process(&eq, in[0], in[1], out[0], out[1], data.numSamples);
+        } else {
+            Automation curves(*changes, audio.values, data.numSamples);
+            bool updated = false;
+            for (int32 frame = 0; frame < data.numSamples;) {
+                unsigned changed = 0;
+                const int32 stop = curves.next(frame, audio.values, changed);
+                if (changed) {
+                    // время перехода уже задано кривой хоста, второй переход её задержал бы
+                    apply(changed, 0.0);
+                    updated = true;
+                }
+                stereo_eq_process(&eq, in[0] + frame, in[1] + frame,
+                                  out[0] + frame, out[1] + frame, stop - frame);
+                frame = stop;
+            }
+            if (updated) toHost.send(audio);
+        }
+
         output.silenceFlags = 0;
         for (int channel = 0; channel < 2; ++channel) {
             if (std::all_of(out[channel], out[channel] + data.numSamples,
@@ -108,44 +135,54 @@ public:
 
 private:
     StereoEq eq{};
-    Settings settings = defaults;
+    Snapshot host, audio;
+    StateTransfer toAudio, toHost;
 
-    static double limitFrequency(double frequency, double rate)
+    StereoEqBandSettings bandAt(size_t band, double rate) const
     {
-        // оставляем запас до частоты найквиста, исходное значение ручки сохраняем
-        return std::min(frequency, 0.49 * rate);
+        const auto* v = audio.values.data() + band * ControlsPerBand;
+        // ограничиваем частоту только при расчёте фильтра, положение ручки не меняем
+        return {std::min(scales[Frequency].plain(v[Frequency]), 0.49 * rate),
+                scales[Gain].plain(v[Gain]), scales[Quality].plain(v[Quality])};
     }
 
-    void readChanges(IParameterChanges& changes)
+    bool prepare(double rate)
     {
-        bool changed[STEREO_EQ_BAND_COUNT] = {};
+        Settings settings{};
+        for (size_t i = 0; i < settings.size(); ++i) settings[i] = bandAt(i, rate);
+        return stereo_eq_init(&eq, rate, settings.data());
+    }
+
+    void apply(unsigned changed, double ms)
+    {
+        if (eq.sample_rate <= 0.0) return;
+        for (size_t band = 0; band < STEREO_EQ_BAND_COUNT; ++band) {
+            if (changed & (1u << band)) {
+                stereo_eq_set_band(&eq, band, bandAt(band, eq.sample_rate), ms);
+            }
+        }
+    }
+
+    void flush(IParameterChanges& changes)
+    {
+        // без аудио нет временной шкалы, поэтому сглаживаем итоговые значения за 10 мс
+        unsigned changed = 0;
         const auto count = changes.getParameterCount();
         for (int32 i = 0; i < count; ++i) {
-            auto* queue = changes.getParameterData(i);
-            if (!queue) continue;
-            const auto id = queue->getParameterId();
-            const auto n = queue->getPointCount();
+            auto* q = changes.getParameterData(i);
+            if (!q) continue;
+            const auto id = q->getParameterId();
+            const auto n = q->getPointCount();
             if (id >= parameterCount || n <= 0) continue;
-
-            // пока на каждый блок берём последнее значение каждой ручки
             int32 offset = 0;
-            ParamValue value = 0.0;
-            if (queue->getPoint(n - 1, offset, value) != kResultOk || !std::isfinite(value)) {
-                continue;
-            }
-            const auto band = id / ControlsPerBand;
-            const auto control = id % ControlsPerBand;
-            settings[band].*fields[control] = scales[control].plain(value);
-            changed[band] = true;
+            double v = 0;
+            if (q->getPoint(n - 1, offset, v) != kResultOk || !std::isfinite(v)) continue;
+            audio.values[id] = std::clamp(v, 0.0, 1.0);
+            changed |= 1u << (id / ControlsPerBand);
         }
-
-        if (eq.sample_rate <= 0.0) return;
-        // передаём три параметра вместе, чтобы запустить один переход на полосу
-        for (size_t band = 0; band < settings.size(); ++band) {
-            if (!changed[band]) continue;
-            auto next = settings[band];
-            next.frequency = limitFrequency(next.frequency, eq.sample_rate);
-            stereo_eq_set_band(&eq, band, next, 10.0);
+        if (changed) {
+            apply(changed, 10.0);
+            toHost.send(audio);
         }
     }
 };
@@ -155,6 +192,16 @@ public:
     static FUnknown* create(void*)
     {
         return static_cast<IEditController*>(new Controller);
+    }
+
+    tresult PLUGIN_API setComponentState(IBStream* stream) override
+    {
+        Values values{};
+        if (!readState(stream, values)) return kResultFalse;
+        for (ParamID id = 0; id < parameterCount; ++id) {
+            if (setParamNormalized(id, values[id]) != kResultOk) return kResultFalse;
+        }
+        return kResultOk;
     }
 
     tresult PLUGIN_API initialize(FUnknown* context) override

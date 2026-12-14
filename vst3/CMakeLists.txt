@@ -1,4 +1,4 @@
-project(DwskrtwEQ VERSION 0.2.0 LANGUAGES CXX)
+project(DwskrtwEQ VERSION 0.3.0 LANGUAGES CXX)
 
 include(FetchContent)
 set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "")
@@ -46,7 +46,7 @@ endif()
 if(APPLE)
     set(module_loader "${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/hosting/module_mac.mm")
     set_source_files_properties("${module_loader}" PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-    add_executable(vst3_tests test_plugin.cpp "${module_loader}")
+    add_executable(vst3_tests test_plugin.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp" "${module_loader}")
     target_compile_features(vst3_tests PRIVATE cxx_std_17)
     target_link_libraries(vst3_tests PRIVATE sdk_hosting VST_PLUGIN_EQ_PL "-framework Cocoa")
     target_compile_definitions(vst3_tests PRIVATE

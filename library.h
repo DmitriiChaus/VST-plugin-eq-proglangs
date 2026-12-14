@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 // коэффициенты уже поделены на a0
 typedef struct {
     double b0, b1, b2;
@@ -84,5 +88,9 @@ void stereo_eq_process_scalar(StereoEq *eq, const float *left_input, const float
 // усиление трёх полос в дб на заданной частоте в герцах
 // от 0 до частоты найквиста включительно, за пределами диапазона возвращает nan
 double stereo_eq_response_db(const StereoEq *eq, double frequency);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

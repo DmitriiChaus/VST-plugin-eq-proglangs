@@ -1,4 +1,4 @@
-project(DwskrtwEQ VERSION 0.3.0 LANGUAGES CXX)
+project(DwskrtwEQ VERSION 0.4.0 LANGUAGES CXX)
 
 include(FetchContent)
 set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "")
@@ -26,6 +26,9 @@ target_compile_definitions(DwskrtwEQ PRIVATE DWSKRTWEQ_VERSION="${PROJECT_VERSIO
 smtg_target_add_plugin_resources(DwskrtwEQ RESOURCES "${vst3sdk_SOURCE_DIR}/LICENSE.txt")
 
 if(APPLE)
+    target_sources(DwskrtwEQ PRIVATE editor.mm)
+    set_source_files_properties(editor.mm test_editor.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(DwskrtwEQ PRIVATE "-framework Cocoa")
     smtg_target_set_bundle(DwskrtwEQ
             BUNDLE_IDENTIFIER "com.dmitriichaus.pleq"
             COMPANY_NAME "DmitriiChaus"
@@ -46,7 +49,7 @@ endif()
 if(APPLE)
     set(module_loader "${vst3sdk_SOURCE_DIR}/public.sdk/source/vst/hosting/module_mac.mm")
     set_source_files_properties("${module_loader}" PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-    add_executable(vst3_tests test_plugin.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp" "${module_loader}")
+    add_executable(vst3_tests test_plugin.cpp test_editor.mm "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp" "${module_loader}")
     target_compile_features(vst3_tests PRIVATE cxx_std_17)
     target_link_libraries(vst3_tests PRIVATE sdk_hosting VST_PLUGIN_EQ_PL "-framework Cocoa")
     target_compile_definitions(vst3_tests PRIVATE

@@ -306,6 +306,8 @@ static void testRestore(const Factory& factory, const VST3::UID& id, MemoryStrea
     std::puts("девять параметров восстановлены, звук совпал с эталоном");
 }
 
+void testEditor(IEditController& controller, const char* preview);
+
 int main(int argc, char** argv)
 {
     try {
@@ -333,6 +335,11 @@ int main(int argc, char** argv)
         }
         testAutomation(factory, effect->ID());
         testRestore(factory, effect->ID(), saved);
+        auto component = openEffect(factory, effect->ID());
+        auto controller = openController(factory, *component);
+        testEditor(*controller, argc > 2 ? argv[2] : nullptr);
+        controller->terminate();
+        component->terminate();
         std::puts("проверки обработки звука в vst3 пройдены");
         return 0;
     } catch (const std::exception& e) {

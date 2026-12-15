@@ -1,6 +1,7 @@
 #include "public.sdk/source/main/pluginfactory.h"
 #include "public.sdk/source/vst/vstaudioeffect.h"
-#include "public.sdk/source/vst/vsteditcontroller.h"
+#include "editor.h"
+#include "pluginterfaces/vst/ivstmessage.h"
 
 #include "automation.h"
 
@@ -66,7 +67,16 @@ public:
             setup.symbolicSampleSize != kSample32 || !prepare(setup.sampleRate)) {
             return kResultFalse;
         }
-        return AudioEffect::setupProcessing(setup);
+        const auto result = AudioEffect::setupProcessing(setup);
+        if (result == kResultOk) sendRate();
+        return result;
+    }
+
+    tresult PLUGIN_API connect(IConnectionPoint* peer) override
+    {
+        const auto result = AudioEffect::connect(peer);
+        if (result == kResultOk && eq.sample_rate > 0) sendRate();
+        return result;
     }
 
     tresult PLUGIN_API setProcessing(TBool state) override
@@ -134,6 +144,17 @@ public:
     }
 
 private:
+    // хост может подключить контроллер как до, так и после настройки процессора
+    void sendRate()
+    {
+        if (!getPeer()) return;
+        auto message = owned(allocateMessage());
+        if (!message || !message->getAttributes()) return;
+        message->setMessageID("DwskrtwEQ.rate");
+        message->getAttributes()->setFloat("hz", eq.sample_rate);
+        sendMessage(message.get());
+    }
+
     StereoEq eq{};
     Snapshot host, audio;
     StateTransfer toAudio, toHost;
@@ -187,7 +208,7 @@ private:
     }
 };
 
-class Controller final : public EditController {
+class Controller final : public EditorController {
 public:
     static FUnknown* create(void*)
     {

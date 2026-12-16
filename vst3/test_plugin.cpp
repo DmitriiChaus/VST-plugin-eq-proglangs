@@ -127,7 +127,7 @@ static IPtr<IEditController> openController(const Factory& factory, IComponent& 
     check(component.getControllerClassId(cid) == kResultOk, "нет id контроллера");
     auto controller = factory.createInstance<IEditController>(VST3::UID(cid));
     check(controller && controller->initialize(nullptr) == kResultOk, "не найден контроллер");
-    check(controller->getParameterCount() == 9, "ожидалось девять параметров");
+    check(controller->getParameterCount() == 10, "ожидалось десять параметров");
     return controller;
 }
 
@@ -247,7 +247,7 @@ static void testRestore(const Factory& factory, const VST3::UID& id, MemoryStrea
 
     // обрываем поток на последней ручке и проверяем, что прежние значения остались
     MemoryStream other;
-    check(component->getState(&other) == kResultOk && other.getSize() == 80,
+    check(component->getState(&other) == kResultOk && other.getSize() == 88,
           "ошибка размера сохранённых настроек");
     std::memset(other.getData() + 8, 0, 8);
     MemoryStream shortState(other.getData(), other.getSize() - 1);
@@ -282,6 +282,18 @@ static void testRestore(const Factory& factory, const VST3::UID& id, MemoryStrea
         check(std::abs(left[i] - refL[i]) < 2e-5 && std::abs(right[i] - refR[i]) < 2e-5,
               "после загрузки проекта изменился отклик");
     }
+    ParameterChanges bypass(1);
+    int32 index = 0;
+    auto* queue = bypass.addParameterData(9, index);
+    check(queue && queue->addPoint(64, 1, index) == kResultOk, "ошибка очереди bypass");
+    left.fill(0.25f);
+    right.fill(-0.15f);
+    processBlock(*processor, left.data(), right.data(), 128, &bypass);
+    check(left[63] != 0.25f, "bypass включился раньше времени");
+    for (int i = 64; i < 128; ++i)
+        check(left[i] == 0.25f && right[i] == -0.15f, "bypass изменил сигнал");
+    std::puts("bypass переключился на заданном отсчёте");
+
     // новый проект загружен, пока хост ещё не забрал предыдущую автоматизацию
     ParameterChanges changes(1);
     addGain(changes, 4, 0, 8);

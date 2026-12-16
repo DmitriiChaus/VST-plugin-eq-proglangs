@@ -42,18 +42,18 @@ public:
     EditProbe() { FUNKNOWN_CTOR }
     ~EditProbe() { FUNKNOWN_DTOR }
     DECLARE_FUNKNOWN_METHODS
-    int active[9]{}, edits[9]{}, finished[9]{};
-    double last[9]{};
+    int active[10]{}, edits[10]{}, finished[10]{};
+    double last[10]{};
     bool valid = true;
 
     tresult PLUGIN_API beginEdit(ParamID tag) override
     {
-        if (tag >= 9 || active[tag]++) valid = false;
+        if (tag >= 10 || active[tag]++) valid = false;
         return kResultOk;
     }
     tresult PLUGIN_API performEdit(ParamID tag, ParamValue v) override
     {
-        if (tag >= 9 || !active[tag] || !(v >= 0 && v <= 1)) {
+        if (tag >= 10 || !active[tag] || !(v >= 0 && v <= 1)) {
             valid = false;
             return kResultFalse;
         }
@@ -63,7 +63,7 @@ public:
     }
     tresult PLUGIN_API endEdit(ParamID tag) override
     {
-        if (tag >= 9 || --active[tag] != 0) valid = false;
+        if (tag >= 10 || --active[tag] != 0) valid = false;
         else ++finished[tag];
         return kResultOk;
     }
@@ -116,15 +116,16 @@ void testEditor(IEditController& controller, const char* preview)
         auto view = owned(controller.createView(ViewType::kEditor));
         ViewRect rect;
         if (!view || view->getSize(&rect) != kResultOk || rect.getWidth() != 900 ||
-            rect.getHeight() != 514 || view->isPlatformTypeSupported(kPlatformTypeNSView) != kResultTrue)
+            rect.getHeight() != 626 || view->isPlatformTypeSupported(kPlatformTypeNSView) != kResultTrue)
             throw std::runtime_error("не найден редактор macos");
-        NSView* parent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 900, 514)];
+        NSView* parent = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 900, 626)];
         NSWindow* window = [[NSWindow alloc] initWithContentRect:parent.frame
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         window.releasedWhenClosed = NO;
         window.contentView = parent;
         auto host = owned(new EditProbe);
         controller.setComponentHandler(host.get());
+        int beforeClose = 0;
         for (int pass = 0; pass < 2; ++pass) {
             if (view->attached((__bridge void*)parent, kPlatformTypeNSView) != kResultOk ||
                 parent.subviews.count != 1) throw std::runtime_error("не удалось открыть редактор");
@@ -137,11 +138,29 @@ void testEditor(IEditController& controller, const char* preview)
                 if (!peer || peer->notify(&message) != kResultOk)
                     throw std::runtime_error("редактор не получил частоту проекта");
                 testDrag(panel, controller, *host);
+                mouse(panel, NSEventTypeLeftMouseDown, 450, 445);
+                for (int k = 0; k < 3; ++k) {
+                    const auto old = controller.getParamNormalized(3+k);
+                    mouse(panel, NSEventTypeLeftMouseDown, 81+300*k,570);
+                    mouse(panel, NSEventTypeLeftMouseDragged, 81+300*k,552);
+                    mouse(panel, NSEventTypeLeftMouseUp, 81+300*k,552);
+                    if (std::abs(host->last[3+k] - old - .1) > 1e-6)
+                        throw std::runtime_error("ошибка поворота ручки");
+                    controller.setParamNormalized(3+k,old);
+                }
+                mouse(panel, NSEventTypeLeftMouseDown, 649,33);
+                mouse(panel, NSEventTypeLeftMouseDown, 649,33);
+                if (host->finished[9] != 2 || host->last[9] != 0)
+                    throw std::runtime_error("ошибка кнопки обхода");
                 auto* flat = render(panel);
                 panel.needsDisplay = NO;
-                const double values[] = {135, 6.5, 0.83, 1100, -5, 1.08, 6100, 5.5, 0.81};
-                for (ParamID i = 0; i < 9; ++i)
-                    controller.setParamNormalized(i, controller.plainParamToNormalized(i, values[i]));
+                NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:@"Silk Curve"
+                                                      action:NSSelectorFromString(@"choose:") keyEquivalent:@""];
+                item.tag = 1;
+                [NSApp sendAction:item.action to:panel from:item];
+                if (std::abs(host->last[4] - 7.0/24) > 1e-6)
+                    throw std::runtime_error("пресет не отправлен хосту");
+                beforeClose = host->finished[6];
                 if (!panel.needsDisplay)
                     throw std::runtime_error("не запрошена перерисовка окна");
                 auto* curve = render(panel);
@@ -173,7 +192,7 @@ void testEditor(IEditController& controller, const char* preview)
                 throw std::runtime_error("редактор остался в окне хоста");
         }
         controller.setComponentHandler(nullptr);
-        if (!host->valid || host->finished[6] != 2 || host->finished[7] != 2)
+        if (!host->valid || host->finished[6] != beforeClose+1 || host->finished[7] != beforeClose+1)
             throw std::runtime_error("при закрытии остался незавершённый жест");
         std::puts("редактор открывается повторно, график реагирует на параметры и частоту проекта");
     }

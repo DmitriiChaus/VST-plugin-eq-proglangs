@@ -13,7 +13,8 @@ using namespace Steinberg::Vst;
 
 // порядок закреплён за id хоста: частота, усиление и добротность каждой полосы
 enum Control : ParamID { Frequency, Gain, Quality, ControlsPerBand };
-constexpr ParamID parameterCount = STEREO_EQ_BAND_COUNT * ControlsPerBand;
+constexpr ParamID bypassId = STEREO_EQ_BAND_COUNT * ControlsPerBand;
+constexpr ParamID parameterCount = bypassId + 1;
 using Settings = std::array<StereoEqBandSettings, STEREO_EQ_BAND_COUNT>;
 constexpr Settings defaults = {{{120.0, 0.0, 0.71}, {1000.0, 0.0, 1.0}, {7500.0, 0.0, 0.71}}};
 

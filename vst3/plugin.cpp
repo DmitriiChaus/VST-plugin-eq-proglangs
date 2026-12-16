@@ -114,7 +114,7 @@ public:
 
         // на тихом входе всё ещё может затухать отклик фильтра из прошлого блока
         if (!changes || changes->getParameterCount() == 0) {
-            stereo_eq_process(&eq, in[0], in[1], out[0], out[1], data.numSamples);
+            render(in[0], in[1], out[0], out[1], data.numSamples);
         } else {
             Automation curves(*changes, audio.values, data.numSamples);
             bool updated = false;
@@ -126,7 +126,7 @@ public:
                     apply(changed, 0.0);
                     updated = true;
                 }
-                stereo_eq_process(&eq, in[0] + frame, in[1] + frame,
+                render(in[0] + frame, in[1] + frame,
                                   out[0] + frame, out[1] + frame, stop - frame);
                 frame = stop;
             }
@@ -172,6 +172,23 @@ private:
         Settings settings{};
         for (size_t i = 0; i < settings.size(); ++i) settings[i] = bandAt(i, rate);
         return stereo_eq_init(&eq, rate, settings.data());
+    }
+
+    void render(const float* l, const float* r, float* outL, float* outR, int32 n)
+    {
+        if (audio.values[bypassId] < 0.5) {
+            stereo_eq_process(&eq, l, r, outL, outR, n);
+            return;
+        }
+        // обновляем историю фильтров и во время обхода
+        float tmpL[128], tmpR[128];
+        for (int32 pos = 0; pos < n;) {
+            const int32 count = std::min<int32>(128, n - pos);
+            stereo_eq_process(&eq, l + pos, r + pos, tmpL, tmpR, count);
+            pos += count;
+        }
+        if (l != outL) std::copy_n(l, n, outL);
+        if (r != outR) std::copy_n(r, n, outR);
     }
 
     void apply(unsigned changed, double ms)
@@ -230,15 +247,17 @@ public:
         const auto result = EditController::initialize(context);
         if (result != kResultOk) return result;
 
-        const TChar* titles[parameterCount] = {
+        const TChar* titles[bypassId] = {
             STR16("Low Shelf Frequency"), STR16("Low Shelf Gain"), STR16("Low Shelf Q"),
             STR16("Peak Frequency"), STR16("Peak Gain"), STR16("Peak Q"),
             STR16("High Shelf Frequency"), STR16("High Shelf Gain"), STR16("High Shelf Q")
         };
         const TChar* units[] = {STR16("Hz"), STR16("dB"), STR16("")};
-        for (ParamID id = 0; id < parameterCount; ++id) {
+        for (ParamID id = 0; id < bypassId; ++id) {
             parameters.addParameter(new EqParameter(id, titles[id], units[id % ControlsPerBand]));
         }
+        parameters.addParameter(STR16("Bypass"), nullptr, 1, 0,
+            ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass, bypassId);
         return kResultOk;
     }
 };

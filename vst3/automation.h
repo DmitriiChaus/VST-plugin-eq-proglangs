@@ -29,7 +29,7 @@ class Automation {
             end = -1;
         }
 
-        double at(int32 frame, int32 frames)
+        double at(int32 frame, int32 frames, bool discrete)
         {
             if (frame == end) {
                 from = to;
@@ -37,6 +37,7 @@ class Automation {
                 advance(frames);
                 return from;
             }
+            if (discrete) return from;
             // до первой точки отсчёт -1 соответствует последнему значению прошлого блока
             const double t = (double(frame) - start) / (double(end) - start);
             return from + (to - from) * t;
@@ -73,13 +74,13 @@ public:
         for (ParamID id = 0; id < parameterCount; ++id) {
             auto& curve = curves[id];
             if (curve.end < 0) continue;
-            const double value = curve.at(frame, frames);
+            const double value = curve.at(frame, frames, id == bypassId);
             if (value != values[id]) {
                 values[id] = value;
                 changed |= 1u << (id / ControlsPerBand);
             }
             if (curve.end >= 0) {
-                stop = std::min(stop, curve.from == curve.to ? curve.end : frame + 1);
+                stop = std::min(stop, (id == bypassId || curve.from == curve.to) ? curve.end : frame + 1);
             }
         }
         return stop;

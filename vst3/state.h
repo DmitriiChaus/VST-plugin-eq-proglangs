@@ -14,7 +14,7 @@ using Values = std::array<double, parameterCount>;
 inline Values initialValues()
 {
     Values result{};
-    for (ParamID id = 0; id < parameterCount; ++id) {
+    for (ParamID id = 0; id < bypassId; ++id) {
         const auto control = id % ControlsPerBand;
         result[id] = scales[control].normalized(defaults[id / ControlsPerBand].*fields[control]);
     }
@@ -22,7 +22,7 @@ inline Values initialValues()
 }
 
 constexpr int32 stateTag = 0x51455744; // четыре байта DWEQ
-constexpr int32 stateVersion = 1;
+constexpr int32 stateVersion = 2;
 
 inline bool writeState(IBStream* stream, const Values& values)
 {
@@ -39,8 +39,8 @@ inline bool readState(IBStream* stream, Values& values)
     int32 tag = 0, version = 0;
     Values next{};
     if (!reader.readInt32(tag) || tag != stateTag ||
-        !reader.readInt32(version) || version != stateVersion ||
-        !reader.readDoubleArray(next.data(), parameterCount)) {
+        !reader.readInt32(version) || (version != 1 && version != stateVersion) ||
+        !reader.readDoubleArray(next.data(), version == 1 ? bypassId : parameterCount)) {
         return false;
     }
     for (double value : next) {

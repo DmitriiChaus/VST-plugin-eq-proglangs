@@ -6,7 +6,7 @@
 #include <cstring>
 
 namespace {
-constexpr int width = 900, height = 514;
+constexpr int width = 900, height = 626;
 constexpr int left = 56, right = 868, center = 230, span = right - left;
 constexpr unsigned accents[] = {0x59f4cd, 0xb59aff, 0xffb574};
 
@@ -218,11 +218,83 @@ void footer(const DwskrtwEQ::Settings& bands)
         text([NSString stringWithFormat:@"Q  %.2f", b.q], x + 274, 477, 14, 0xbac2d7, 1);
     }
 }
+constexpr double presets[][9] = {
+    {120,0,.71,1000,0,1,7500,0,.71},
+    {135,6.5,.83,1100,-5,1.08,6100,5.5,.81},
+    {125,-5,.74,2950,3.8,1.32,9400,4,.72},
+    {170,4,.7,790,2,.81,5200,-5,.8}
+};
+NSArray* namesForMenu() { return @[@"Flat", @"Silk Curve", @"Vocal Air", @"Warm Tape"]; }
+
+void controls(DwskrtwEQ::EditorController* owner, int selected)
+{
+    NSString* title = @"Custom";
+    for (int i = 0; i < 4; ++i) {
+        bool match = true;
+        for (unsigned j = 0; j < 9; ++j)
+            if (std::abs(owner->getParamNormalized(j) -
+                         owner->plainParamToNormalized(j, presets[i][j])) > 1e-7) match = false;
+        if (match) title = namesForMenu()[i];
+    }
+    [color(0x12151d) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(362,15,176,36) xRadius:8 yRadius:8] fill];
+    text(title, 444, 33, 14, 0xeff1fa, .5, true);
+    text(@"⌄", 518, 30, 17, 0xc3c6d4, .5);
+    const bool bypass = owner->getParamNormalized(9) >= .5;
+    const unsigned power = bypass ? 0xffb574 : 0x59f4cd;
+    text(bypass ? @"BYPASS" : @"ON", 627, 33, 12, power, 1, true);
+    auto* arc = [NSBezierPath bezierPath];
+    [arc appendBezierPathWithArcWithCenter:NSMakePoint(649,33) radius:10 startAngle:-55 endAngle:235];
+    arc.lineWidth = 2;
+    [color(power) setStroke];
+    [arc stroke];
+    line(649,21,649,32,color(power),2);
+
+    gradient(NSMakeRect(0,514,width,112),0x212530,0x151820);
+    const auto c = accents[selected];
+    NSArray* labels = @[@"частота", @"усиление", @"добротность"];
+    for (int i = 0; i < 3; ++i) {
+        const double x = 81 + i*300, y = 570;
+        const int tag = 3*selected+i;
+        const double v = owner->getParamNormalized(tag);
+        const double plain = owner->normalizedParamToPlain(tag,v);
+        auto pos = [=](double a, double r) {
+            const double angle = (a-.5)*1.5*M_PI;
+            return NSMakePoint(x+r*std::sin(angle),y-r*std::cos(angle));
+        };
+        for (int k = 0; k <= 30; ++k) {
+            const auto a = pos(k/30.,41), b = pos(k/30., k%5 ? 43 : 46);
+            line(a.x,a.y,b.x,b.y,color(0x858ea5));
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            const double from = pass && i == 1 ? .5 : 0;
+            const double to = pass ? v : 1;
+            auto* ring = [NSBezierPath bezierPath];
+            [ring moveToPoint:pos(from,36)];
+            for (int k=1; k<=96; ++k) [ring lineToPoint:pos(from+(to-from)*k/96.,36)];
+            ring.lineWidth = 3;
+            [color(pass ? c : 0x0b0c13) setStroke];
+            [ring stroke];
+        }
+        auto* face = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-30,y-30,60,60)];
+        NSGradient* g = [[NSGradient alloc] initWithStartingColor:color(0x565e70)
+                                                     endingColor:color(0x222632)];
+        [g drawInBezierPath:face angle:90];
+        auto a = pos(v,15), b = pos(v,26);
+        line(a.x,a.y,b.x,b.y,color(c),3);
+        text(labels[i],x+65,555,13,0xb6bed0);
+        NSString* value = i == 0 ? [NSString stringWithFormat:@"%.0f Hz",plain] :
+                          i == 1 ? [NSString stringWithFormat:@"%+.1f dB",plain] :
+                                   [NSString stringWithFormat:@"%.2f",plain];
+        text(value,x+65,582,21,0xf4f5ff,0,true);
+    }
+}
 } // namespace
 
 @interface DwskrtwEQPanel : NSView {
     Plot _plot;
-    int _selected, _drag;
+    int _selected, _drag, _knob;
+    double _start;
     NSPoint _origin;
     StereoEqBandSettings _initial;
     double _limit;
@@ -238,6 +310,7 @@ void footer(const DwskrtwEQ::Settings& bands)
     self = [super initWithFrame:frame];
     if (self) {
         _selected = 1;
+        _knob = -1;
         _drag = -1;
     }
     return self;
@@ -245,6 +318,11 @@ void footer(const DwskrtwEQ::Settings& bands)
 
 - (void)finishDrag
 {
+    if (_knob >= 0) {
+        const int tag = _knob;
+        _knob = -1;
+        if (self.owner) self.owner->endEdit(tag);
+    }
     if (_drag < 0) return;
     const int tag = 3 * _drag;
     _drag = -1;
@@ -261,11 +339,51 @@ void footer(const DwskrtwEQ::Settings& bands)
     [super viewWillMoveToWindow:window];
 }
 
+- (void)change:(int)tag value:(double)v
+{
+    auto* c = self.owner;
+    if (!c || c->getParamNormalized(tag) == v) return;
+    c->beginEdit(tag);
+    c->setParamNormalized(tag,v);
+    c->performEdit(tag,v);
+    c->endEdit(tag);
+}
+
+- (void)choose:(NSMenuItem*)item
+{
+    if (!self.owner || item.tag < 0 || item.tag >= 4) return;
+    for (int i = 0; i < 9; ++i)
+        [self change:i value:self.owner->plainParamToNormalized(i,presets[item.tag][i])];
+}
+
 - (void)mouseDown:(NSEvent*)event
 {
     [self finishDrag];
     if (!self.owner || _plot.octaves <= 0) return;
     const auto p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (NSPointInRect(p, NSMakeRect(362,15,176,36))) {
+        NSMenu* menu = [[NSMenu alloc] initWithTitle:@"Presets"];
+        for (NSString* name in namesForMenu()) {
+            NSMenuItem* item = [menu addItemWithTitle:name action:@selector(choose:) keyEquivalent:@""];
+            item.target = self;
+            item.tag = menu.numberOfItems - 1;
+        }
+        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(362,52) inView:self];
+        return;
+    }
+    if (NSPointInRect(p, NSMakeRect(572,12,100,42))) {
+        [self change:9 value:(self.owner->getParamNormalized(9) < .5 ? 1 : 0)];
+        return;
+    }
+    if (p.y >= 514) {
+        const int i = std::clamp(int(p.x/300),0,2);
+        if (std::hypot(p.x-81-300*i,p.y-570)>48) return;
+        _knob = 3*_selected+i;
+        _origin = p;
+        _start = self.owner->getParamNormalized(_knob);
+        self.owner->beginEdit(_knob);
+        return;
+    }
     if (p.y >= 404) {
         // нижняя панель позволяет выбрать полосу даже при совпадении точек
         _selected = std::clamp(int(p.x / 300), 0, 2);
@@ -295,7 +413,15 @@ void footer(const DwskrtwEQ::Settings& bands)
 - (void)mouseDragged:(NSEvent*)event
 {
     auto* controller = self.owner;
-    if (_drag < 0 || !controller) return;
+    if (!controller) return;
+    if (_knob >= 0) {
+        const auto cursor = [self convertPoint:event.locationInWindow fromView:nil];
+        const double v = std::clamp(_start + (_origin.y - cursor.y)/180.0, 0.0, 1.0);
+        controller->setParamNormalized(_knob,v);
+        controller->performEdit(_knob,v);
+        return;
+    }
+    if (_drag < 0) return;
     const auto p = [self convertPoint:event.locationInWindow fromView:nil];
     const int tag = 3 * _drag;
     auto send = [controller](unsigned param, double plain) {
@@ -338,6 +464,7 @@ void footer(const DwskrtwEQ::Settings& bands)
     _plot.octaves = 0;
     if (stereo_eq_init(&eq, rate, bands.data())) graph(eq, _plot);
     footer(bands);
+    controls(controller, _selected);
     if (_plot.octaves <= 0) return;
     line(_selected * 300 + 1, 405, _selected * 300 + 299, 405, color(accents[_selected]), 2);
     for (int i = 0; i < 3; ++i) {

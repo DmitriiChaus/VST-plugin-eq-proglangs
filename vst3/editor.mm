@@ -60,7 +60,50 @@ void header(double rate)
     text(label, right, 33, 14, 0xe7ebf7, 1);
 }
 
-void graph(const StereoEq& eq)
+struct Plot {
+    NSPoint dots[3]{};
+    double octaves = 0, limit = 12, maxHz = 20000;
+    DwskrtwEQ::Settings bands{};
+};
+
+void point(NSPoint p, int band, bool selected)
+{
+    const unsigned rgb = accents[band];
+    auto circle = [p](double r) {
+        return [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(p.x - r, p.y - r, 2*r, 2*r)];
+    };
+    [color(rgb, 0.13) setFill];
+    [circle(selected ? 22 : 16) fill];
+    [color(0x0d111b) setFill];
+    [circle(selected ? 15 : 12) fill];
+    [color(rgb) setFill];
+    [circle(10) fill];
+    if (selected) {
+        [color(rgb) setStroke];
+        NSBezierPath* ring = circle(15);
+        ring.lineWidth = 1.5;
+        [ring stroke];
+    }
+    text([NSString stringWithFormat:@"%d", band + 1], p.x, p.y, 12, 0x10131c, 0.5, true);
+}
+
+void hint(const Plot& plot, int band)
+{
+    const auto p = plot.dots[band];
+    const auto& b = plot.bands[band];
+    const double x = std::clamp<double>(p.x, 100, width - 100);
+    const double y = p.y < 140 ? p.y + 43 : p.y - 43;
+    auto* box = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x-84, y-15, 168, 30)
+                                               xRadius:7 yRadius:7];
+    [color(0x191e2a, 0.98) setFill];
+    [box fill];
+    [color(accents[band], 0.55) setStroke];
+    [box stroke];
+    text([NSString stringWithFormat:@"%.0f Hz", b.frequency], x-7, y, 13, 0xe9edf9, 1);
+    text([NSString stringWithFormat:@"%+.1f dB", b.gain_db], x+7, y, 13, accents[band], 0, true);
+}
+
+void graph(const StereoEq& eq, Plot& plot)
 {
     gradient(NSMakeRect(0, 66, width, 338), 0x0d111b, 0x141724);
     // одинаковая ширина на графике соответствует одинаковому отношению частот
@@ -77,7 +120,14 @@ void graph(const StereoEq& eq)
     }
     // при наложении полос сумма может выйти за пределы одной ручки
     const double limit = std::ceil(peak / 6) * 6;
+    plot.limit = limit;
+    plot.octaves = octaves;
+    plot.maxHz = std::min(20000.0, eq.sample_rate * 0.49);
     auto y = [limit](double db) { return center - 132 * db / limit; };
+    for (int i = 0; i < 3; ++i) {
+        const auto f = plot.bands[i].frequency;
+        plot.dots[i] = NSMakePoint(x(f), y(stereo_eq_response_db(&eq, f)));
+    }
     for (int base = 10; base <= 10000; base *= 10) {
         for (int k = 1; k < 10; ++k) {
             const int f = k * base;
@@ -170,11 +220,103 @@ void footer(const DwskrtwEQ::Settings& bands)
 }
 } // namespace
 
-@interface DwskrtwEQPanel : NSView
+@interface DwskrtwEQPanel : NSView {
+    Plot _plot;
+    int _selected, _drag;
+    NSPoint _origin;
+    StereoEqBandSettings _initial;
+    double _limit;
+    bool _movedX;
+}
+- (void)finishDrag;
 @property(nonatomic, assign) DwskrtwEQ::EditorController* owner;
 @end
 
 @implementation DwskrtwEQPanel
+- (instancetype)initWithFrame:(NSRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (self) {
+        _selected = 1;
+        _drag = -1;
+    }
+    return self;
+}
+
+- (void)finishDrag
+{
+    if (_drag < 0) return;
+    const int tag = 3 * _drag;
+    _drag = -1;
+    if (self.owner) {
+        self.owner->endEdit(tag + 1);
+        self.owner->endEdit(tag);
+    }
+    self.needsDisplay = YES;
+}
+
+- (void)viewWillMoveToWindow:(NSWindow*)window
+{
+    if (!window) [self finishDrag];
+    [super viewWillMoveToWindow:window];
+}
+
+- (void)mouseDown:(NSEvent*)event
+{
+    [self finishDrag];
+    if (!self.owner || _plot.octaves <= 0) return;
+    const auto p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (p.y >= 404) {
+        // нижняя панель позволяет выбрать полосу даже при совпадении точек
+        _selected = std::clamp(int(p.x / 300), 0, 2);
+        self.needsDisplay = YES;
+        return;
+    }
+    double best = 19;
+    for (int i = 0; i < 3; ++i) {
+        const auto dot = _plot.dots[i];
+        const double distance = std::hypot(p.x - dot.x, p.y - dot.y);
+        if (distance < best || (i == _selected && distance == best)) {
+            _drag = i;
+            best = distance;
+        }
+    }
+    if (_drag < 0) return;
+    _selected = _drag;
+    _origin = p;
+    _movedX = false;
+    _initial = _plot.bands[_drag];
+    _limit = _plot.limit;
+    self.owner->beginEdit(3 * _drag);
+    self.owner->beginEdit(3 * _drag + 1);
+    self.needsDisplay = YES;
+}
+
+- (void)mouseDragged:(NSEvent*)event
+{
+    auto* controller = self.owner;
+    if (_drag < 0 || !controller) return;
+    const auto p = [self convertPoint:event.locationInWindow fromView:nil];
+    const int tag = 3 * _drag;
+    auto send = [controller](unsigned param, double plain) {
+        const double v = controller->plainParamToNormalized(param, plain);
+        if (std::abs(v - controller->getParamNormalized(param)) < 1e-12) return;
+        controller->setParamNormalized(param, v);
+        controller->performEdit(param, v);
+    };
+    // захват за край точки не должен менять настройку до движения мыши
+    if (p.x != _origin.x || _movedX) {
+        _movedX = true;
+        const double f = _initial.frequency * std::exp2((p.x - _origin.x) * _plot.octaves / span);
+        send(tag, std::clamp(f, 20.0, _plot.maxHz));
+    }
+    // в середине перехода полки отклик равен половине её усиления в дб
+    const double delta = (_origin.y - p.y) * _limit / 132;
+    send(tag + 1, std::clamp(_initial.gain_db + delta * (_drag == 1 ? 1 : 2), -12.0, 12.0));
+}
+
+- (void)mouseUp:(NSEvent*)event { [self finishDrag]; }
+
 - (BOOL)isFlipped { return YES; }
 - (void)drawRect:(NSRect)dirty
 {
@@ -182,7 +324,7 @@ void footer(const DwskrtwEQ::Settings& bands)
     if (!controller) return;
     const double reported = controller->displayRate();
     const double rate = reported > 0 ? reported : 48000.0;
-    DwskrtwEQ::Settings bands{};
+    auto& bands = _plot.bands;
     for (unsigned i = 0; i < 3; ++i) {
         const auto read = [controller, i](unsigned index) {
             const unsigned tag = i * 3 + index;
@@ -193,8 +335,16 @@ void footer(const DwskrtwEQ::Settings& bands)
     // отдельная копия фильтров для графика не затрагивает историю аудиопотока
     StereoEq eq{};
     header(reported);
-    if (stereo_eq_init(&eq, rate, bands.data())) graph(eq);
+    _plot.octaves = 0;
+    if (stereo_eq_init(&eq, rate, bands.data())) graph(eq, _plot);
     footer(bands);
+    if (_plot.octaves <= 0) return;
+    line(_selected * 300 + 1, 405, _selected * 300 + 299, 405, color(accents[_selected]), 2);
+    for (int i = 0; i < 3; ++i) {
+        if (i != _selected) point(_plot.dots[i], i, false);
+    }
+    point(_plot.dots[_selected], _selected, true);
+    if (_drag >= 0) hint(_plot, _drag);
 }
 @end
 
@@ -225,6 +375,7 @@ public:
     tresult PLUGIN_API removed() override
     {
         if (!panel) return kResultFalse;
+        [panel finishDrag];
         panel.owner = nullptr;
         [panel removeFromSuperview];
         panel = nil;

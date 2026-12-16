@@ -5,6 +5,7 @@
 #include "public.sdk/source/vst/hosting/hostclasses.h"
 
 #include <cstring>
+#include <cmath>
 #include <stdexcept>
 
 using namespace Steinberg;
@@ -35,6 +36,79 @@ static bool samePlot(NSBitmapImageRep* a, NSBitmapImageRep* b)
     return std::memcmp(a.bitmapData + 130 * stride, b.bitmapData + 130 * stride, 240 * stride) == 0;
 }
 
+// имитируем принимающую сторону хоста и проверяем границы каждого жеста
+class EditProbe final : public IComponentHandler {
+public:
+    EditProbe() { FUNKNOWN_CTOR }
+    ~EditProbe() { FUNKNOWN_DTOR }
+    DECLARE_FUNKNOWN_METHODS
+    int active[9]{}, edits[9]{}, finished[9]{};
+    double last[9]{};
+    bool valid = true;
+
+    tresult PLUGIN_API beginEdit(ParamID tag) override
+    {
+        if (tag >= 9 || active[tag]++) valid = false;
+        return kResultOk;
+    }
+    tresult PLUGIN_API performEdit(ParamID tag, ParamValue v) override
+    {
+        if (tag >= 9 || !active[tag] || !(v >= 0 && v <= 1)) {
+            valid = false;
+            return kResultFalse;
+        }
+        ++edits[tag];
+        last[tag] = v;
+        return kResultOk;
+    }
+    tresult PLUGIN_API endEdit(ParamID tag) override
+    {
+        if (tag >= 9 || --active[tag] != 0) valid = false;
+        else ++finished[tag];
+        return kResultOk;
+    }
+    tresult PLUGIN_API restartComponent(int32) override { return kResultOk; }
+};
+IMPLEMENT_FUNKNOWN_METHODS(EditProbe, IComponentHandler, IComponentHandler::iid)
+
+static void mouse(NSView* panel, NSEventType type, double x, double y)
+{
+    const NSPoint where = [panel convertPoint:NSMakePoint(x, y) toView:nil];
+    NSEvent* event = [NSEvent mouseEventWithType:type location:where modifierFlags:0
+        timestamp:0 windowNumber:panel.window.windowNumber context:nil eventNumber:1
+        clickCount:1 pressure:1];
+    if (type == NSEventTypeLeftMouseDown) [panel mouseDown:event];
+    else if (type == NSEventTypeLeftMouseDragged) [panel mouseDragged:event];
+    else [panel mouseUp:event];
+}
+
+static void testDrag(NSView* panel, IEditController& controller, EditProbe& host)
+{
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned tag = i * 3;
+        const double f = controller.getParamNormalized(tag);
+        const double q = controller.getParamNormalized(tag + 2);
+        const double x = 56 + 812 * f;
+        render(panel);
+        mouse(panel, NSEventTypeLeftMouseDown, x, 230);
+        mouse(panel, NSEventTypeLeftMouseDragged, x + 40.6, 197);
+        render(panel);
+        mouse(panel, NSEventTypeLeftMouseUp, x + 40.6, 197);
+        const double expected = i == 1 ? 3 : 6;
+        if (!host.valid || host.finished[tag] != 1 || host.finished[tag+1] != 1 ||
+            host.edits[tag] != 1 || host.edits[tag+1] != 1 || host.edits[tag+2] ||
+            std::abs(host.last[tag] - f - 0.05) > 1e-6 ||
+            std::abs(controller.normalizedParamToPlain(tag+1, host.last[tag+1]) - expected) > 1e-6 ||
+            controller.getParamNormalized(tag+2) != q ||
+            controller.getParamNormalized(tag) != host.last[tag] ||
+            controller.getParamNormalized(tag+1) != host.last[tag+1])
+            throw std::runtime_error("хост получил неверные параметры при перетаскивании");
+        controller.setParamNormalized(tag, f);
+        controller.setParamNormalized(tag+1, 0.5);
+    }
+    std::puts("три точки передают частоту и усиление хосту, добротность не меняется");
+}
+
 void testEditor(IEditController& controller, const char* preview)
 {
     @autoreleasepool {
@@ -49,6 +123,8 @@ void testEditor(IEditController& controller, const char* preview)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         window.releasedWhenClosed = NO;
         window.contentView = parent;
+        auto host = owned(new EditProbe);
+        controller.setComponentHandler(host.get());
         for (int pass = 0; pass < 2; ++pass) {
             if (view->attached((__bridge void*)parent, kPlatformTypeNSView) != kResultOk ||
                 parent.subviews.count != 1) throw std::runtime_error("не удалось открыть редактор");
@@ -60,6 +136,7 @@ void testEditor(IEditController& controller, const char* preview)
                 message.getAttributes()->setFloat("hz", 48000);
                 if (!peer || peer->notify(&message) != kResultOk)
                     throw std::runtime_error("редактор не получил частоту проекта");
+                testDrag(panel, controller, *host);
                 auto* flat = render(panel);
                 panel.needsDisplay = NO;
                 const double values[] = {135, 6.5, 0.83, 1100, -5, 1.08, 6100, 5.5, 0.81};
@@ -78,10 +155,26 @@ void testEditor(IEditController& controller, const char* preview)
                 message.getAttributes()->setFloat("hz", 96000);
                 if (peer->notify(&message) != kResultOk || samePlot(curve, render(panel)))
                     throw std::runtime_error("график не учитывает частоту проекта");
+            } else {
+                // совмещаем точки, выбираем верхнюю полку и закрываем окно прямо во время жеста
+                NSView* panel = parent.subviews.firstObject;
+                for (unsigned i = 0; i < 3; ++i) {
+                    controller.setParamNormalized(i * 3, 0.5);
+                    controller.setParamNormalized(i * 3 + 1, 0.5);
+                }
+                render(panel);
+                mouse(panel, NSEventTypeLeftMouseDown, 750, 440);
+                mouse(panel, NSEventTypeLeftMouseDown, 462, 230);
+                mouse(panel, NSEventTypeLeftMouseDragged, 1000, -50);
+                if (host->last[6] != 1 || host->last[7] != 1)
+                    throw std::runtime_error("ошибка выбора полосы или ограничения диапазона");
             }
             if (view->removed() != kResultOk || parent.subviews.count)
                 throw std::runtime_error("редактор остался в окне хоста");
         }
+        controller.setComponentHandler(nullptr);
+        if (!host->valid || host->finished[6] != 2 || host->finished[7] != 2)
+            throw std::runtime_error("при закрытии остался незавершённый жест");
         std::puts("редактор открывается повторно, график реагирует на параметры и частоту проекта");
     }
 }

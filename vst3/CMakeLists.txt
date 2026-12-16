@@ -1,4 +1,4 @@
-project(DwskrtwEQ VERSION 0.4.0 LANGUAGES CXX)
+project(DwskrtwEQ VERSION 0.5.0 LANGUAGES CXX)
 
 include(FetchContent)
 set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES OFF CACHE BOOL "")
